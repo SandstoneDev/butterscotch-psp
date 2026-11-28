@@ -1,0 +1,75 @@
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -18998,45 +18998,47 @@
+     return RValue_makeUndefined();
+ }
+ 
+-static RValue builtin_mp_grid_add_rectangle(VMContext* ctx, RValue* args, int32_t argCount) {
+-    REQUIRE_ARGC_AT_LEAST("mp_grid_add_rectangle", 5, RValue_makeUndefined());
+-    Runner* runner = ctx->runner;
+-    MpGrid* g = mpGridGet(runner, RValue_toInt32(args[0]));
+-    if (g == nullptr) return RValue_makeUndefined();
+-    int32_t x1 = RValue_toInt32(args[1]);
+-    int32_t y1 = RValue_toInt32(args[2]);
+-    int32_t x2 = RValue_toInt32(args[3]);
+-    int32_t y2 = RValue_toInt32(args[4]);
++// mp_grid_add_rectangle/mp_grid_clear_rectangle take ROOM coordinates, not cell
++// indices. GameMaker-HTML5 yyMPGrid.SetRect: integer arguments, min/max swap,
++// cell = trunc((coord - origin) / cellsize), lower bounds clamped to 0, upper
++// bounds clamped to the last cell, both ends inclusive.
++static int32_t mpGridTruncCell(GMLReal value) {
++    return (int32_t) value;
++}
++
++static void mpGridSetRect(MpGrid* g, RValue* args, uint8_t value) {
++    int32_t ax1 = RValue_toInt32(args[1]);
++    int32_t ay1 = RValue_toInt32(args[2]);
++    int32_t ax2 = RValue_toInt32(args[3]);
++    int32_t ay2 = RValue_toInt32(args[4]);
++    int32_t x1 = mpGridTruncCell(((GMLReal) (ax2 > ax1 ? ax1 : ax2) - g->left) / g->cellWidth);
++    int32_t x2 = mpGridTruncCell(((GMLReal) (ax2 > ax1 ? ax2 : ax1) - g->left) / g->cellWidth);
++    int32_t y1 = mpGridTruncCell(((GMLReal) (ay2 > ay1 ? ay1 : ay2) - g->top) / g->cellHeight);
++    int32_t y2 = mpGridTruncCell(((GMLReal) (ay2 > ay1 ? ay2 : ay1) - g->top) / g->cellHeight);
+     if (x1 < 0) x1 = 0;
+     if (y1 < 0) y1 = 0;
+     if (x2 >= g->hcells) x2 = g->hcells - 1;
+     if (y2 >= g->vcells) y2 = g->vcells - 1;
+     for (int32_t cx = x1; x2 >= cx; cx++) {
+         for (int32_t cy = y1; y2 >= cy; cy++) {
+-            g->cells[cx * g->vcells + cy] = 1;
++            g->cells[cx * g->vcells + cy] = value;
+         }
+     }
++}
++
++static RValue builtin_mp_grid_add_rectangle(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("mp_grid_add_rectangle", 5, RValue_makeUndefined());
++    MpGrid* g = mpGridGet(ctx->runner, RValue_toInt32(args[0]));
++    if (g == nullptr) return RValue_makeUndefined();
++    mpGridSetRect(g, args, 1);
+     return RValue_makeUndefined();
+ }
+ 
+ static RValue builtin_mp_grid_clear_rectangle(VMContext* ctx, RValue* args, int32_t argCount) {
+     REQUIRE_ARGC_AT_LEAST("mp_grid_clear_rectangle", 5, RValue_makeUndefined());
+-    Runner* runner = ctx->runner;
+-    MpGrid* g = mpGridGet(runner, RValue_toInt32(args[0]));
++    MpGrid* g = mpGridGet(ctx->runner, RValue_toInt32(args[0]));
+     if (g == nullptr) return RValue_makeUndefined();
+-    int32_t x1 = RValue_toInt32(args[1]);
+-    int32_t y1 = RValue_toInt32(args[2]);
+-    int32_t x2 = RValue_toInt32(args[3]);
+-    int32_t y2 = RValue_toInt32(args[4]);
+-    if (x1 < 0) x1 = 0;
+-    if (y1 < 0) y1 = 0;
+-    if (x2 >= g->hcells) x2 = g->hcells - 1;
+-    if (y2 >= g->vcells) y2 = g->vcells - 1;
+-    for (int32_t cx = x1; x2 >= cx; cx++) {
+-        for (int32_t cy = y1; y2 >= cy; cy++) {
+-            g->cells[cx * g->vcells + cy] = 0;
+-        }
+-    }
++    mpGridSetRect(g, args, 0);
+     return RValue_makeUndefined();
+ }
+ 

@@ -1,0 +1,26 @@
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -1002,13 +1002,17 @@
+         if (d->type == DRAWABLE_TILE) {
+             if (runner->renderer != nullptr) {
+                 RoomTile* tile = &room->tiles[d->tileIndex];
+-                // Skip tiles whose layer was hidden via tile_layer_hide(). Filtered here (not in the cache) so toggling layer visibility doesn't invalidate.
+-                ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
+-                if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
+                 float offsetX = 0.0f, offsetY = 0.0f;
+-                if (layerIdx >= 0) {
+-                    offsetX = runner->tileLayerMap[layerIdx].value.offsetX;
+-                    offsetY = runner->tileLayerMap[layerIdx].value.offsetY;
++                // An untouched room has no layer overrides. Avoid a hash lookup
++                // per tile while still observing changes from earlier Draw events.
++                if (runner->tileLayerMap != nullptr) {
++                    ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
++                    if (layerIdx >= 0) {
++                        const TileLayerState* layer = &runner->tileLayerMap[layerIdx].value;
++                        if (!layer->visible) continue;
++                        offsetX = layer->offsetX;
++                        offsetY = layer->offsetY;
++                    }
+                 }
+ 
+ #ifdef ENABLE_VM_TRACING

@@ -1,0 +1,614 @@
+--- a/src/collision.h
++++ b/src/collision.h
+@@ -8,6 +8,7 @@
+ #include "vm.h"
+ 
+ #include "math_compat.h"
++#include <string.h>
+ 
+ // Checks if an instance matches a collision target.
+ // target >= INSTANCE_ID_BASE: instance ID (match specific instance)
+@@ -19,11 +20,6 @@
+     return VM_isObjectOrDescendant(dataWin, inst->objectIndex, target);
+ }
+ 
+-typedef struct {
+-    GMLReal left, right, top, bottom;
+-    bool valid;
+-} InstanceBBox;
+-
+ // Returns the collision sprite for an instance (mask sprite if set, else display sprite)
+ static inline Sprite* Collision_getSprite(DataWin* dataWin, Instance* inst) {
+     int32_t sprIdx = (inst->maskIndex >= 0) ? inst->maskIndex : inst->spriteIndex;
+@@ -31,79 +27,123 @@
+     return &dataWin->sprt.sprites[sprIdx];
+ }
+ 
+-// Computes the axis-aligned bounding box for an instance using its collision sprite
++static inline uint32_t Collision_floatBits(float value) {
++    uint32_t bits;
++    memcpy(&bits, &value, sizeof(bits));
++    return bits;
++}
++
++static inline uint64_t Collision_realBits(GMLReal value) {
++    uint64_t bits = 0;
++    memcpy(&bits, &value, sizeof(value));
++    return bits;
++}
++
++// Exact ties-to-even on the IEEE double used by the PSP VM. Avoid four soft
++// double floor/subtract calls for every temporary position in a wall probe.
++static inline GMLReal Collision_roundEdge(GMLReal value) {
++#ifdef USE_FLOAT_REALS
++    return GMLReal_bankersRound(value);
++#else
++    uint64_t bits = Collision_realBits(value);
++    uint64_t magnitude = bits & UINT64_C(0x7fffffffffffffff);
++    unsigned exponent = (unsigned)(magnitude >> 52);
++    if (magnitude == 0 || exponent >= 1075) return value;
++    if (exponent < 1022) return 0.0;
++    if (exponent == 1022) {
++        if (magnitude == UINT64_C(0x3fe0000000000000)) return 0.0;
++        return bits >> 63 ? -1.0 : 1.0;
++    }
++    unsigned fractionalBits = 1075 - exponent;
++    uint64_t unit = UINT64_C(1) << fractionalBits;
++    uint64_t fraction = magnitude & (unit - 1);
++    uint64_t halfway = unit >> 1;
++    if (fraction > halfway || (fraction == halfway && (magnitude & unit))) magnitude += unit;
++    bits = (bits & UINT64_C(0x8000000000000000)) | (magnitude & ~(unit - 1));
++    memcpy(&value, &bits, sizeof(value));
++    return value;
++#endif
++}
++
++static inline void Collision_cacheLocalBounds(InstanceBBoxCache* cache, Sprite* sprite, Instance* inst) {
++    GMLReal left = sprite->bboxMode == 1 ? 0.0 : (GMLReal)sprite->marginLeft;
++    GMLReal right = sprite->bboxMode == 1 ? (GMLReal)sprite->width : (GMLReal)(sprite->marginRight + 1);
++    GMLReal top = sprite->bboxMode == 1 ? 0.0 : (GMLReal)sprite->marginTop;
++    GMLReal bottom = sprite->bboxMode == 1 ? (GMLReal)sprite->height : (GMLReal)(sprite->marginBottom + 1);
++    GMLReal x0 = inst->imageXscale * (left - (GMLReal)sprite->originX);
++    GMLReal x1 = inst->imageXscale * (right - (GMLReal)sprite->originX);
++    GMLReal y0 = inst->imageYscale * (top - (GMLReal)sprite->originY);
++    GMLReal y1 = inst->imageYscale * (bottom - (GMLReal)sprite->originY);
++    if (GMLReal_fabs(inst->imageAngle) > 0.0001) {
++        GMLReal rad = inst->imageAngle * M_PI / 180.0;
++        GMLReal cs = GMLReal_cos(rad), sn = GMLReal_sin(rad);
++        GMLReal x[4] = {cs*x0 + sn*y0, cs*x1 + sn*y0, cs*x0 + sn*y1, cs*x1 + sn*y1};
++        GMLReal y[4] = {-sn*x0 + cs*y0, -sn*x1 + cs*y0, -sn*x0 + cs*y1, -sn*x1 + cs*y1};
++        x0 = x1 = x[0];
++        y0 = y1 = y[0];
++        for (int i = 1; i < 4; i++) {
++            if (x0 > x[i]) x0 = x[i];
++            if (x[i] > x1) x1 = x[i];
++            if (y0 > y[i]) y0 = y[i];
++            if (y[i] > y1) y1 = y[i];
++        }
++    }
++    cache->localLeft = x0;
++    cache->localRight = x1;
++    cache->localTop = y0;
++    cache->localBottom = y1;
++}
++
+ static inline InstanceBBox Collision_computeBBox(Runner* runner, Instance* inst) {
+-    InstanceBBox ret;
+-    Sprite* spr = Collision_getSprite(runner->dataWin, inst);
+-    if (spr == nullptr) {
+-        ZERO_STRUCT(ret);
+-        return ret;
+-    }
+-
+-    GMLReal marginL = (spr->bboxMode == 1) ? 0.0 : (GMLReal) spr->marginLeft;
+-    GMLReal marginR = (spr->bboxMode == 1) ? (GMLReal) spr->width : (GMLReal) (spr->marginRight + 1);
+-    GMLReal marginT = (spr->bboxMode == 1) ? 0.0 : (GMLReal) spr->marginTop;
+-    GMLReal marginB = (spr->bboxMode == 1) ? (GMLReal) spr->height : (GMLReal) (spr->marginBottom + 1);
+-    GMLReal originX = (GMLReal) spr->originX;
+-    GMLReal originY = (GMLReal) spr->originY;
+-
+-    GMLReal left, right, top, bottom;
+-    if (GMLReal_fabs(inst->imageAngle) > 0.0001) {
+-        // Compute rotated AABB: transform the 4 corners of the unrotated bbox
+-        GMLReal rad = inst->imageAngle * M_PI / 180.0;
+-        GMLReal cs = GMLReal_cos(rad);
+-        GMLReal sn = GMLReal_sin(rad);
+-
+-        // Local-space corners relative to origin, scaled
+-        GMLReal lx0 = inst->imageXscale * (marginL - originX);
+-        GMLReal ly0 = inst->imageYscale * (marginT - originY);
+-        GMLReal lx1 = inst->imageXscale * (marginR - originX);
+-        GMLReal ly1 = inst->imageYscale * (marginB - originY);
+-
+-        // Rotate all 4 corners (CW rotation matching renderer's negated angle for Y-down screen coords)
+-        GMLReal cx[4], cy[4];
+-        cx[0] = cs * lx0 + sn * ly0;  cy[0] = -sn * lx0 + cs * ly0;
+-        cx[1] = cs * lx1 + sn * ly0;  cy[1] = -sn * lx1 + cs * ly0;
+-        cx[2] = cs * lx0 + sn * ly1;  cy[2] = -sn * lx0 + cs * ly1;
+-        cx[3] = cs * lx1 + sn * ly1;  cy[3] = -sn * lx1 + cs * ly1;
+-
+-        GMLReal minX = cx[0], maxX = cx[0], minY = cy[0], maxY = cy[0];
+-        for (int c = 1; 4 > c; c++) {
+-            if (minX > cx[c]) minX = cx[c];
+-            if (cx[c] > maxX) maxX = cx[c];
+-            if (minY > cy[c]) minY = cy[c];
+-            if (cy[c] > maxY) maxY = cy[c];
+-        }
+-
+-        left   = inst->x + minX;
+-        right  = inst->x + maxX;
+-        top    = inst->y + minY;
+-        bottom = inst->y + maxY;
+-    } else {
+-        // No rotation fast path
+-        left   = inst->x + inst->imageXscale * (marginL - originX);
+-        right  = inst->x + inst->imageXscale * (marginR - originX);
+-        top    = inst->y + inst->imageYscale * (marginT - originY);
+-        bottom = inst->y + inst->imageYscale * (marginB - originY);
+-
+-        // Normalize if negative scale
+-        if (left > right) { GMLReal tmp = left; left = right; right = tmp; }
+-        if (top > bottom) { GMLReal tmp = top; top = bottom; bottom = tmp; }
+-    }
+-
+-    if (runner->collisionCompatibilityMode) {
+-        left   = GMLReal_bankersRound(left);
+-        top    = GMLReal_bankersRound(top);
+-        right  = GMLReal_bankersRound(right);
+-        bottom = GMLReal_bankersRound(bottom);
+-    }
+-
+-    ret.left = left;
+-    ret.right = right;
+-    ret.top = top;
+-    ret.bottom = bottom;
+-    ret.valid = true;
+-    return ret;
++    Sprite* sprite = Collision_getSprite(runner->dataWin, inst);
++    if (sprite == nullptr) return (InstanceBBox){0};
++
++    InstanceBBoxCache* cache = &inst->bboxCache;
++    uint32_t sx = Collision_floatBits(inst->imageXscale), sy = Collision_floatBits(inst->imageYscale);
++    uint64_t angle = Collision_realBits(inst->imageAngle);
++    if (!cache->localReady || cache->scaleX != sx || cache->scaleY != sy || cache->angle != angle ||
++        cache->mode != sprite->bboxMode || cache->width != sprite->width || cache->height != sprite->height ||
++        cache->marginLeft != sprite->marginLeft || cache->marginRight != sprite->marginRight ||
++        cache->marginTop != sprite->marginTop || cache->marginBottom != sprite->marginBottom ||
++        cache->originX != sprite->originX || cache->originY != sprite->originY) {
++        cache->scaleX = sx;
++        cache->scaleY = sy;
++        cache->angle = angle;
++        cache->mode = sprite->bboxMode;
++        cache->width = sprite->width;
++        cache->height = sprite->height;
++        cache->marginLeft = sprite->marginLeft;
++        cache->marginRight = sprite->marginRight;
++        cache->marginTop = sprite->marginTop;
++        cache->marginBottom = sprite->marginBottom;
++        cache->originX = sprite->originX;
++        cache->originY = sprite->originY;
++        Collision_cacheLocalBounds(cache, sprite, inst);
++        cache->localReady = true;
++        cache->worldReady = false;
++    }
++
++    uint32_t x = Collision_floatBits(inst->x), y = Collision_floatBits(inst->y);
++    bool compat = runner->collisionCompatibilityMode;
++    if (cache->worldReady && cache->x == x && cache->y == y && cache->compatibilityMode == compat)
++        return cache->world;
++
++    GMLReal left = inst->x + cache->localLeft, right = inst->x + cache->localRight;
++    GMLReal top = inst->y + cache->localTop, bottom = inst->y + cache->localBottom;
++    if (left > right) { GMLReal t = left; left = right; right = t; }
++    if (top > bottom) { GMLReal t = top; top = bottom; bottom = t; }
++    if (compat) {
++        left = Collision_roundEdge(left);
++        right = Collision_roundEdge(right);
++        top = Collision_roundEdge(top);
++        bottom = Collision_roundEdge(bottom);
++    }
++    cache->x = x;
++    cache->y = y;
++    cache->compatibilityMode = compat;
++    cache->world = (InstanceBBox){left, right, top, bottom, true};
++    cache->worldReady = true;
++    return cache->world;
+ }
+ 
+ static inline bool Collision_hasFrameMasks(Sprite* sprite) {
+@@ -381,6 +421,19 @@
+     return Collision_segmentVsAARect(lx1, ly1, lx2, ly2, obb.lx0, obb.ly0, obb.lx1 - eps, obb.ly1 - eps);
+ }
+ 
++static inline bool Collision_pixelInBounds(const Sprite* sprite, int32_t x, int32_t y) {
++    if (x < 0 || y < 0 || x >= (int32_t)sprite->width || y >= (int32_t)sprite->height) return false;
++    return sprite->bboxMode == 1 || (x >= sprite->marginLeft && x <= sprite->marginRight &&
++                                     y >= sprite->marginTop && y <= sprite->marginBottom);
++}
++
++static inline bool Collision_maskPixel(const Sprite* sprite, const uint8_t* mask, int32_t x, int32_t y) {
++    int32_t mx = x - sprite->maskOffsetX, my = y - sprite->maskOffsetY;
++    if (mx < 0 || my < 0 || mx >= (int32_t)sprite->maskWidth || my >= (int32_t)sprite->maskHeight) return false;
++    uint32_t bytesPerRow = (sprite->maskWidth + 7) / 8;
++    return (mask[my * bytesPerRow + (mx >> 3)] & (1 << (7 - (mx & 7)))) != 0;
++}
++
+ // Tests if world point (px, py) is inside the given instance's collision shape.
+ // The point is inverse-transformed into sprite-local coords (translation, rotation, inverse scale, origin), bounds-checked against the sprite texture and then against its bounding box (the margins).
+ // Precise sprites (sepMasks == 1) additionally require the mask bit at the resulting local pixel to be set.
+@@ -413,31 +466,54 @@
+     int32_t ix = (int32_t) localX;
+     int32_t iy = (int32_t) localY;
+ 
+-    // Bounds check
+-    if (0 > ix || 0 > iy || ix >= (int32_t) spr->width || iy >= (int32_t) spr->height) return false;
+-
+-    // The bounding box gates every collision in GameMaker: for a non-precise sprite it is the whole shape, and a
+-    // precise mask is only consulted inside it. The margins are the box in sprite-local pixels, right and bottom
+-    // inclusive; bbox mode 1 means the full image, as Collision_computeBBox treats it. Without this a sprite drawn
+-    // on a large transparent canvas (a settings toggle whose canvas is the whole panel) answered to clicks anywhere
+-    // on the canvas.
+-    if (spr->bboxMode != 1 &&
+-        (ix < spr->marginLeft || ix > spr->marginRight || iy < spr->marginTop || iy > spr->marginBottom)) return false;
+-
+-    if (Collision_hasFrameMasks(spr)) {
+-        // Pick mask for current frame
+-        uint32_t frameIdx = ((uint32_t) inst->imageIndex) % spr->maskCount;
+-        uint8_t* mask = spr->masks[frameIdx];
+-        // Masks are stored at maskWidth x maskHeight starting at (maskOffsetX, maskOffsetY) in sprite-local space.
+-        // Pre-2024.6 this is the full sprite with zero offset; 2024.6+ it is the bounding box.
+-        int32_t mx = ix - spr->maskOffsetX;
+-        int32_t my = iy - spr->maskOffsetY;
+-        if (0 > mx || 0 > my || mx >= (int32_t) spr->maskWidth || my >= (int32_t) spr->maskHeight) return false;
+-        uint32_t bytesPerRow = (spr->maskWidth + 7) / 8;
+-        return (mask[my * bytesPerRow + (mx >> 3)] & (1 << (7 - (mx & 7)))) != 0;
+-    }
+-
+-    return true;
++    if (!Collision_pixelInBounds(spr, ix, iy)) return false;
++    if (!Collision_hasFrameMasks(spr)) return true;
++    uint32_t frame = ((uint32_t)inst->imageIndex) % spr->maskCount;
++    return Collision_maskPixel(spr, spr->masks[frame], ix, iy);
++}
++
++typedef struct {
++    Sprite* sprite;
++    const uint8_t* mask;
++    GMLReal cosAngle, sinAngle;
++    float x, y, scaleX, scaleY;
++    bool rotated;
++} CollisionPointProbe;
++
++static inline CollisionPointProbe Collision_preparePointProbe(Sprite* sprite, Instance* inst) {
++    CollisionPointProbe probe = {
++        .sprite = sprite, .x = inst->x, .y = inst->y,
++        .scaleX = inst->imageXscale, .scaleY = inst->imageYscale,
++        .rotated = GMLReal_fabs(inst->imageAngle) > 0.0001,
++    };
++    if (probe.rotated) {
++        GMLReal radians = inst->imageAngle * M_PI / 180.0;
++        probe.cosAngle = GMLReal_cos(radians);
++        probe.sinAngle = GMLReal_sin(radians);
++    }
++    if (Collision_hasFrameMasks(sprite))
++        probe.mask = sprite->masks[((uint32_t)inst->imageIndex) % sprite->maskCount];
++    return probe;
++}
++
++static inline GMLReal Collision_inverseScale(GMLReal distance, float scale) {
++    if (scale == 1.0f) return distance;
++    if (scale == -1.0f) return -distance;
++    return distance / scale;
++}
++
++static inline bool Collision_probePoint(const CollisionPointProbe* probe, GMLReal px, GMLReal py) {
++    GMLReal dx = px - probe->x, dy = py - probe->y;
++    if (probe->rotated) {
++        GMLReal rx = probe->cosAngle * dx - probe->sinAngle * dy;
++        dy = probe->sinAngle * dx + probe->cosAngle * dy;
++        dx = rx;
++    }
++    Sprite* sprite = probe->sprite;
++    int32_t ix = (int32_t)(Collision_inverseScale(dx, probe->scaleX) + (GMLReal)sprite->originX);
++    int32_t iy = (int32_t)(Collision_inverseScale(dy, probe->scaleY) + (GMLReal)sprite->originY);
++    return Collision_pixelInBounds(sprite, ix, iy) &&
++           (probe->mask == nullptr || Collision_maskPixel(sprite, probe->mask, ix, iy));
+ }
+ 
+ // Returns true if the two instances' collision shapes overlap.
+@@ -532,13 +608,17 @@
+         sampleOffset = 0.5;
+     }
+ 
++    if (0.0001 > GMLReal_fabs(a->imageXscale) || 0.0001 > GMLReal_fabs(a->imageYscale) ||
++        0.0001 > GMLReal_fabs(b->imageXscale) || 0.0001 > GMLReal_fabs(b->imageYscale)) return false;
++    const CollisionPointProbe probeA = Collision_preparePointProbe(sprA, a);
++    const CollisionPointProbe probeB = Collision_preparePointProbe(sprB, b);
+     for (int32_t py = startY; (compatMode ? py <= endY : py < endY); py++) {
++        GMLReal wpy = (GMLReal)py + sampleOffset;
+         for (int32_t px = startX; (compatMode ? px <= endX : px < endX); px++) {
+-            GMLReal wpx = (GMLReal) px + sampleOffset;
+-            GMLReal wpy = (GMLReal) py + sampleOffset;
+-
+-            if (!Collision_pointInInstance(sprA, a, wpx, wpy)) continue;
+-            if (!Collision_pointInInstance(sprB, b, wpx, wpy)) continue;
++            GMLReal wpx = (GMLReal)px + sampleOffset;
++
++            if (!Collision_probePoint(&probeA, wpx, wpy)) continue;
++            if (!Collision_probePoint(&probeB, wpx, wpy)) continue;
+             return true;
+         }
+     }
+--- a/src/instance.h
++++ b/src/instance.h
+@@ -28,6 +28,21 @@
+     bool compatibilityMode, ready;
+     InstancePlacementBox box;
+ } InstancePlacementCache;
++
++typedef struct {
++    GMLReal left, right, top, bottom;
++    bool valid;
++} InstanceBBox;
++
++typedef struct {
++    uint32_t scaleX, scaleY, x, y;
++    uint64_t angle;
++    uint32_t mode, width, height;
++    int32_t marginLeft, marginRight, marginTop, marginBottom, originX, originY;
++    GMLReal localLeft, localRight, localTop, localBottom;
++    bool localReady, worldReady, compatibilityMode;
++    InstanceBBox world;
++} InstanceBBoxCache;
+ 
+ struct Instance {
+     uint32_t instanceId;
+@@ -100,6 +115,7 @@
+     bool timelineRunning;
+ 
+     InstancePlacementCache placementCache;
++    InstanceBBoxCache bboxCache;
+     uint32_t placementBlockerSlot; // Index plus one in the live runner instance list.
+     bool spatialGridUntracked; // Room transition cleared cells while the old grid still exists.
+ };
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -10,6 +10,7 @@
+ #include "profiler.h"
+ #include "string_builder.h"
+ #include "opword.h"
++#include "sha1.h"
+ #include "op.h"
+ #include "cmpop.h"
+ 
+@@ -3463,6 +3464,42 @@
+ 
+ // ===[ Public API ]===
+ 
++// Only these stock scripts move their caller along a line, test a boolean
++// collision excluding that caller, then restore its position before returning.
++static void detectMetroLineCode(VMContext* ctx) {
++    static const struct {
++        const char* name;
++        uint32_t length;
++        uint8_t digest[20];
++    } scripts[] = {
++        {"gml_Script_scrCollisionLine", 492,
++         {0xab,0x15,0xe7,0xf7,0x77,0x73,0xd7,0x6c,0x45,0x3f,0x11,0x79,0x33,0x17,0xea,0xae,0xfe,0xe4,0xde,0x30}},
++        {"gml_Script_scrCollisionLineDouble", 540,
++         {0x2c,0xe0,0x09,0xe2,0xa1,0xd0,0x92,0x3e,0x89,0x0b,0xb4,0x2a,0x7b,0x15,0x5e,0x8c,0xdf,0xf4,0x5e,0x9d}},
++        {"gml_Script_scrCollisionLineExt", 580,
++         {0x44,0x12,0x9f,0x10,0x2a,0x79,0xbd,0x90,0xfa,0xc8,0x0d,0x16,0x33,0xf4,0x2e,0xc8,0xdf,0xa0,0xce,0x7e}},
++    };
++    DataWin* data = ctx->dataWin;
++    for (unsigned i = 0; i < sizeof(scripts) / sizeof(*scripts); i++) ctx->metroLineCode[i] = -1;
++    if (data->gen8.wadVersion != 16 || !data->bytecodeBuffer) return;
++    for (uint32_t i = 0; i < data->code.count; i++) {
++        const CodeEntry* code = &data->code.entries[i];
++        if (!code->present || !code->name || code->offset ||
++            code->bytecodeAbsoluteOffset < data->bytecodeBufferBase ||
++            (uint64_t)code->bytecodeAbsoluteOffset + code->length > data->fileSize) continue;
++        for (unsigned j = 0; j < sizeof(scripts) / sizeof(*scripts); j++) {
++            if (code->length != scripts[j].length || strcmp(code->name, scripts[j].name)) continue;
++            uint8_t digest[20];
++            SHA1_CTX hash;
++            SHA1Init(&hash);
++            SHA1Update(&hash, data->bytecodeBuffer + (code->bytecodeAbsoluteOffset - data->bytecodeBufferBase),
++                       code->length);
++            SHA1Final(digest, &hash);
++            if (!memcmp(digest, scripts[j].digest, sizeof(digest))) ctx->metroLineCode[j] = (int32_t)i;
++        }
++    }
++}
++
+ VMContext* VM_create(DataWin* dataWin) {
+ #ifdef PLATFORM_PS2
+     // Place VMContext in scratchpad RAM
+@@ -3473,6 +3510,7 @@
+     VMContext* ctx = (VMContext *)safeCalloc(1, sizeof(VMContext));
+ #endif
+     ctx->dataWin = dataWin;
++    detectMetroLineCode(ctx);
+     ctx->stack.top = 0;
+ 
+     ctx->profiler = nullptr; // lazily allocated by Profiler_setEnabled(&ctx->profiler, true)
+@@ -3707,6 +3745,14 @@
+     callFrame.eventObjectIndex = eventObjectIndex;
+     callFrame.eventType = eventType;
+     callFrame.eventSubtype = eventSubtype;
++    MetroLineScope lineScope;
++    MetroLineScope* previousLineScope = ctx->metroLineScope;
++    bool useLineScope = selfInstance && ctx->runner && ctx->runner->metroPlacementGridEnabled &&
++        (codeIndex == ctx->metroLineCode[0] || codeIndex == ctx->metroLineCode[1] || codeIndex == ctx->metroLineCode[2]);
++    if (useLineScope) {
++        lineScope = (MetroLineScope){.frame = &callFrame, .startX = selfInstance->x, .startY = selfInstance->y};
++        ctx->metroLineScope = &lineScope;
++    }
+     uint32_t localsCount = code->localsCount;
+     if (IS_WAD17_OR_HIGHER(ctx) || IS_WAD14_OR_BELOW(ctx)) {
+         callFrame.currentCodeLocalsSlotMap = &ctx->codeLocalsSlotMaps[codeIndex];
+@@ -3775,6 +3821,16 @@
+ 
+     free(callFrame.scriptArgs);
+ 
++    if (useLineScope) {
++        // A normal line script restores its position and leaves the caller
++        // queued for the same later resync as the original. On an early
++        // exit with a different position, materialize the pending update.
++        if (lineScope.deferred &&
++            (selfInstance->x != lineScope.startX || selfInstance->y != lineScope.startY)) {
++            SpatialGrid_syncGrid(ctx->runner, ctx->runner->spatialGrid);
++        }
++        ctx->metroLineScope = previousLineScope;
++    }
+     ctx->currentCallFrame = callFrame.parent;
+ 
+     // Restore caller frame
+--- a/src/vm.h
++++ b/src/vm.h
+@@ -104,6 +104,12 @@
+ #define VM_STACK_SIZE 1024
+ #define VM_EXCEPTION_HANDLER_FRAME_STACK_SIZE 16
+ 
++typedef struct MetroLineScope {
++    CallFrame* frame;
++    float startX, startY;
++    bool deferred;
++} MetroLineScope;
++
+ typedef struct {
+     int32_t top;
+     RValue slots[VM_STACK_SIZE];
+@@ -145,6 +151,8 @@
+     uint32_t ip;
+     struct Instance* globalScopeInstance; // used when GLOB scripts are being executed, and used for the "global" reference
+     DataWin* dataWin;
++    int32_t metroLineCode[3];
++    struct MetroLineScope* metroLineScope;
+     struct Runner* runner;
+     FuncCallCache* funcCallCache;
+ 
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -14040,6 +14040,25 @@
+     return RValue_makeUndefined();
+ }
+ 
++static bool deferLineCallerSync(VMContext* ctx, const Instance* caller) {
++    MetroLineScope* scope = ctx->metroLineScope;
++    if (scope == nullptr || scope->frame != ctx->currentCallFrame || caller != scope->frame->initialSelf ||
++        (caller->x == scope->startX && caller->y == scope->startY) ||
++        !isfinite(caller->x) || !isfinite(caller->y)) return false;
++
++    SpatialGrid* grid = ctx->runner->spatialGrid;
++    if (!grid->populated || !caller->spatialGridDirty || arrlen(grid->dirtyInstances) != 1 ||
++        (uint32_t)grid->dirtyInstances[0] != caller->instanceId) return false;
++
++    // The caller is excluded from every boolean query inside this script.
++    // Leave its queued update alone while all other grid entries are current.
++    scope->deferred = true;
++#ifdef METRO_PROFILE
++    MetroProf_deferMeetingSync();
++#endif
++    return true;
++}
++
+ // place_meeting(x, y, obj) - returns true if the calling instance would collide with obj at position (x, y)
+ static RValue builtin_place_meeting(VMContext* ctx, RValue* args, int32_t argCount) {
+     METRO_COLLISION_SCOPE(METRO_COL_PLACE_MEETING, ctx->currentCallFrame->self);
+@@ -14054,8 +14073,34 @@
+     int32_t target = VM_resolveInstanceTarget(ctx, RValue_toInt32(args[2]));
+     if (target == INSTANCE_NOONE) return RValue_makeBool(false);
+ 
+-    // ALWAYS SYNC THE GRID BEFORE CHANGING THE INSTANCE POSITION TO AVOID "SYNCING" THE TEST POSITION!
+-    SpatialGrid_syncGrid(runner, runner->spatialGrid);
++    // Sync before changing the test position. The stock line scripts may
++    // defer a caller-only update until their real position is restored.
++    if (!deferLineCallerSync(ctx, caller)) SpatialGrid_syncGrid(runner, runner->spatialGrid);
++
++    // A boolean meeting against a small object family can test that bucket
++    // directly. The recorded cells still gate the exact same candidates.
++    enum { DIRECT_BUCKET_LIMIT = 8 };
++    Instance** bucket = nullptr;
++    int32_t directCount = -1;
++    SpatialGrid* grid = runner->spatialGrid;
++    if (runner->metroPlacementGridEnabled && grid->populated && !grid->placementUnsafe &&
++        target >= 0 && target < INSTANCE_ID_BASE && (uint32_t)target < runner->dataWin->objt.count) {
++        bucket = runner->instancesByObject[target];
++        int32_t n = (int32_t)arrlen(bucket);
++        if (n <= DIRECT_BUCKET_LIMIT) {
++            directCount = n;
++            repeat(n, i) {
++                if (bucket[i]->spatialGridUntracked) {
++                    directCount = -1;
++                    break;
++                }
++            }
++#ifdef METRO_PROFILE
++            if (directCount >= 0) MetroProf_directMeeting();
++#endif
++            if (directCount == 0) return RValue_makeBool(false);
++        }
++    }
+ 
+     // Save current position and temporarily move to test position
+     GMLReal savedX = caller->x;
+@@ -14069,25 +14114,39 @@
+     if (callerBBox.valid) {
+         SpatialGridQuery query = SpatialGrid_prepareQuery(runner, callerBBox.left, callerBBox.top, callerBBox.right, callerBBox.bottom, target);
+ 
+-        for (int32_t gx = query.range.minGridX; query.range.maxGridX >= gx && !found; gx++) {
+-            for (int32_t gy = query.range.minGridY; query.range.maxGridY >= gy && !found; gy++) {
+-                Instance** cell = runner->spatialGrid->grid[SpatialGrid_cellIndex(runner->spatialGrid, gx, gy)];
+-                int32_t cellLen = (int32_t) arrlen(cell);
+-                repeat(cellLen, ci) {
+-                    Instance* other = cell[ci];
+-                    if (!other->active || other == caller) continue;
+-                    if (other->lastCollisionQueryId == query.queryId) continue;
+-                    other->lastCollisionQueryId = query.queryId;
+-
+-                    if (!query.matchAll && query.filterByObject && !VM_isObjectOrDescendant(runner->dataWin, other->objectIndex, target)) continue;
+-                    if (!query.matchAll && query.filterByInstanceId && other->instanceId != (uint32_t) target) continue;
+-
+-                    InstanceBBox otherBBox = Collision_computeBBox(runner, other);
+-                    if (!otherBBox.valid) continue;
+-
+-                    if (Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox)) {
+-                        found = true;
+-                        break;
++        if (directCount >= 0) {
++            repeat(directCount, i) {
++                Instance* other = bucket[i];
++                if (!other->active || other == caller || other->lastCollisionQueryId == query.queryId ||
++                    !SpatialGrid_instanceOverlapsRange(other, query.range)) continue;
++                other->lastCollisionQueryId = query.queryId;
++                InstanceBBox otherBBox = Collision_computeBBox(runner, other);
++                if (otherBBox.valid && Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox)) {
++                    found = true;
++                    break;
++                }
++            }
++        } else {
++            for (int32_t gx = query.range.minGridX; query.range.maxGridX >= gx && !found; gx++) {
++                for (int32_t gy = query.range.minGridY; query.range.maxGridY >= gy && !found; gy++) {
++                    Instance** cell = runner->spatialGrid->grid[SpatialGrid_cellIndex(runner->spatialGrid, gx, gy)];
++                    int32_t cellLen = (int32_t) arrlen(cell);
++                    repeat(cellLen, ci) {
++                        Instance* other = cell[ci];
++                        if (!other->active || other == caller) continue;
++                        if (other->lastCollisionQueryId == query.queryId) continue;
++                        other->lastCollisionQueryId = query.queryId;
++
++                        if (!query.matchAll && query.filterByObject && !VM_isObjectOrDescendant(runner->dataWin, other->objectIndex, target)) continue;
++                        if (!query.matchAll && query.filterByInstanceId && other->instanceId != (uint32_t) target) continue;
++
++                        InstanceBBox otherBBox = Collision_computeBBox(runner, other);
++                        if (!otherBBox.valid) continue;
++
++                        if (Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox)) {
++                            found = true;
++                            break;
++                        }
+                     }
+                 }
+             }

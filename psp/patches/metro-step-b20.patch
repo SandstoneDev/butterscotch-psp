@@ -1,0 +1,94 @@
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -3717,6 +3717,8 @@
+     if ((eventType != EVENT_STEP && eventType != EVENT_ALARM) || self == nullptr ||
+         self->objectIndex < 0 || (uint32_t)self->objectIndex >= ctx->dataWin->objt.count) return false;
+     const char* name = ctx->dataWin->objt.objects[self->objectIndex].name;
++    int32_t enemyBase = MetroProf_enemyBase();
++    if (enemyBase >= 0 && VM_isObjectOrDescendant(ctx->dataWin, self->objectIndex, enemyBase)) return true;
+     return name && (!strcmp(name, "objEnemyMelee") || !strcmp(name, "objEnemyMeleeStationary") ||
+                     !strcmp(name, "objESubwayStatic"));
+ }
+@@ -3726,11 +3728,14 @@
+     require(codeIndex >= 0 && ctx->dataWin->code.count > (uint32_t) codeIndex);
+ #ifdef METRO_PROFILE
+     // Recursive script calls belong to the caller's VM/AI interval.
+-    bool profileVM = MetroProf_isDetailed() && ctx->currentCallFrame == nullptr;
++    bool profileVM = (MetroProf_isDetailed() || MetroProf_isStepSample()) && ctx->currentCallFrame == nullptr;
+     bool profileAI = profileVM && isMetroEnemyUpdate(ctx, selfInstance, eventType);
+-    if (profileVM) MetroProf_beginVm(eventType == EVENT_DRAW,
+-        selfInstance ? selfInstance->objectIndex : -1, eventObjectIndex, eventSubtype);
+-    if (profileAI) MetroProf_begin(METRO_PROF_AI);
++    if (profileVM) {
++        MetroProf_beginVm(eventType == EVENT_DRAW,
++            selfInstance ? selfInstance->objectIndex : -1, eventObjectIndex, eventSubtype);
++        MetroProf_tagStepVm(codeIndex, eventType);
++    }
++    if (profileAI) MetroProf_beginAI(selfInstance->objectIndex);
+ #endif
+     CodeEntry* code = &ctx->dataWin->code.entries[codeIndex];
+ 
+--- a/src/collision.h
++++ b/src/collision.h
+@@ -9,6 +9,9 @@
+ 
+ #include "math_compat.h"
+ #include <string.h>
++#ifdef METRO_PROFILE
++#include "metro_profile.h"
++#endif
+ 
+ // Checks if an instance matches a collision target.
+ // target >= INSTANCE_ID_BASE: instance ID (match specific instance)
+@@ -589,6 +592,9 @@
+         return true;
+     }
+ 
++#ifdef METRO_PROFILE
++    METRO_MASK_SCOPE(METRO_PROF_MASK_PAIR, a->objectIndex, b->objectIndex);
++#endif
+     // Pixel scan over the AABB intersection.
+     // Modern: floor..ceil with exclusive upper bound, sample pixel centers (+0.5).
+     // Compatibility: truncated int range with inclusive upper bound, sample pixel corners (no +0.5).
+@@ -616,6 +622,9 @@
+         GMLReal wpy = (GMLReal)py + sampleOffset;
+         for (int32_t px = startX; (compatMode ? px <= endX : px < endX); px++) {
+             GMLReal wpx = (GMLReal)px + sampleOffset;
++#ifdef METRO_PROFILE
++            METRO_MASK_CELL();
++#endif
+ 
+             if (!Collision_probePoint(&probeA, wpx, wpy)) continue;
+             if (!Collision_probePoint(&probeB, wpx, wpy)) continue;
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -14235,6 +14235,9 @@
+             break;
+         }
+ 
++#ifdef METRO_PROFILE
++        METRO_MASK_SCOPE(METRO_PROF_MASK_LINE, self ? self->objectIndex : -1, inst->objectIndex);
++#endif
+         // Recompute dx/dy for the clipped segment
+         GMLReal cdx = xr - xl;
+         GMLReal cdy = yr - yl;
+@@ -14251,6 +14254,9 @@
+             int32_t endY   = (int32_t) GMLReal_fmin(bbox.bottom, yb);
+             for (int32_t py = startY; endY >= py && !found; py++) {
+                 GMLReal px = (GMLReal_fabs(vdy) > 0.0001) ? xt + ((GMLReal) py - yt) * vdx / vdy : xt;
++#ifdef METRO_PROFILE
++                METRO_MASK_CELL();
++#endif
+                 if (Collision_pointInInstance(spr, inst, px + 0.5, (GMLReal) py + 0.5)) {
+                     found = true;
+                 }
+@@ -14261,6 +14267,9 @@
+             int32_t endX   = (int32_t) GMLReal_fmin(bbox.right, xr);
+             for (int32_t px = startX; endX >= px && !found; px++) {
+                 GMLReal py = (GMLReal_fabs(cdx) > 0.0001) ? yl + ((GMLReal) px - xl) * cdy / cdx : yl;
++#ifdef METRO_PROFILE
++                METRO_MASK_CELL();
++#endif
+                 if (Collision_pointInInstance(spr, inst, (GMLReal) px + 0.5, py + 0.5)) {
+                     found = true;
+                 }

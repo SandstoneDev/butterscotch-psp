@@ -1,0 +1,40 @@
+--- a/src/runner_mouse.h
++++ b/src/runner_mouse.h
+@@ -38,6 +38,9 @@
+     // Cursor cached in app-surface (FBO) pixel space
+     double screenX, screenY;
+     double normalizedX, normalizedY;
++    // Analog aiming can supply a room-space target independent of the camera.
++    bool worldPositionOverride;
++    double worldX, worldY;
+     bool buttonDown[GML_MOUSE_BUTTON_COUNT];
+     bool buttonPressed[GML_MOUSE_BUTTON_COUNT];
+     bool buttonReleased[GML_MOUSE_BUTTON_COUNT];
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -3451,6 +3451,12 @@
+ void Runner_getMouseRoomPosition(Runner* runner, GMLReal* outX, GMLReal* outY) {
++    if (runner->mouse->worldPositionOverride) {
++        *outX = (GMLReal) runner->mouse->worldX;
++        *outY = (GMLReal) runner->mouse->worldY;
++        return;
++    }
++
+     double fboX = runner->mouse->screenX;
+     double fboY = runner->mouse->screenY;
+ 
+     if (runner->currentRoom == nullptr) {
+         *outX = (GMLReal) fboX;
+--- a/src/data_win.c
++++ b/src/data_win.c
+@@ -2731,7 +2731,9 @@
+ 
+     size_t funcChunkStart = BinaryReader_getPosition(reader);
+     size_t funcChunkEnd = funcChunkStart + chunkLength;
+-    if (!DataWin_isVersionAtLeast(dw, 2024, 8, 0, 0) && chunkLength != 0) {
++    // An empty BC16 CodeLocals list can resemble modern alignment padding.
++    if (dw->gen8.wadVersion >= 17 && chunkLength != 0 &&
++        !DataWin_isVersionAtLeast(dw, 2024, 8, 0, 0)) {
+         uint32_t probeCount = BinaryReader_readUint32(reader);
+         size_t afterFunctions = BinaryReader_getPosition(reader) + (size_t) probeCount * 12;
+         bool is2024_8 = false;

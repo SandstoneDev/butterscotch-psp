@@ -1,0 +1,209 @@
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -1,4 +1,6 @@
+ #include "vm.h"
++#include "metro_profile.h"
++
+ #include "vm_builtins.h"
+ #include "instance.h"
+ #include "runner.h"
+@@ -3672,8 +3674,26 @@
+     return shget(ctx->codeLocalsMap, (char*) codeName);
+ }
+ 
++#ifdef METRO_PROFILE
++static bool isMetroEnemyUpdate(const VMContext* ctx, const Instance* self, int32_t eventType) {
++    if ((eventType != EVENT_STEP && eventType != EVENT_ALARM) || self == nullptr ||
++        self->objectIndex < 0 || (uint32_t)self->objectIndex >= ctx->dataWin->objt.count) return false;
++    const char* name = ctx->dataWin->objt.objects[self->objectIndex].name;
++    return name && (!strcmp(name, "objEnemyMelee") || !strcmp(name, "objEnemyMeleeStationary") ||
++                    !strcmp(name, "objESubwayStatic"));
++}
++#endif
++
+ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance, Instance* otherInstance, int32_t eventObjectIndex, int32_t eventType, int32_t eventSubtype, RValue* args, int32_t argCount) {
+     require(codeIndex >= 0 && ctx->dataWin->code.count > (uint32_t) codeIndex);
++#ifdef METRO_PROFILE
++    // Recursive script calls belong to the caller's VM/AI interval.
++    bool profileVM = ctx->currentCallFrame == nullptr;
++    bool profileAI = profileVM && isMetroEnemyUpdate(ctx, selfInstance, eventType);
++    if (profileVM) MetroProf_beginVm(eventType == EVENT_DRAW,
++        selfInstance ? selfInstance->objectIndex : -1, eventObjectIndex, eventSubtype);
++    if (profileAI) MetroProf_begin(METRO_PROF_AI);
++#endif
+     CodeEntry* code = &ctx->dataWin->code.entries[codeIndex];
+ 
+     // Create a CallFrame for this script
+@@ -3764,6 +3784,10 @@
+     // Keep in mind that recent GameMaker versions do seem to emit Pop/Popz when exiting loops (example: when using a repeat + return) but older versions DO need it
+     unwindVMStack(ctx, stackTopWhenTheCallFrameWasCreated);
+ 
++#ifdef METRO_PROFILE
++    if (profileAI) MetroProf_end();
++    if (profileVM) MetroProf_end();
++#endif
+     return result;
+ }
+ 
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -1,4 +1,6 @@
+ #include "runner.h"
++#include "metro_profile.h"
++
+ #include "vm_builtins.h"
+ #include "physics/physics.h"
+ #include "data_win.h"
+@@ -3716,6 +3718,7 @@
+ }
+ 
+ static void dispatchCollisionEvents(Runner* runner) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION_DISPATCH);
+     DataWin* dataWin = runner->dataWin;
+     // Iterate only the objects that have any collision event in their parent chain.
+     int32_t* allSelfObjects = (runner->objectsWithAnyEventOfType != nullptr) ? runner->objectsWithAnyEventOfType[EVENT_COLLISION] : nullptr;
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -1,4 +1,6 @@
+ #include "vm_builtins.h"
++#include "metro_profile.h"
++
+ #include "physics/physics.h"
+ #include "video.h"
+ #include "binary_utils.h"
+@@ -7486,6 +7488,7 @@
+ // ===[ COLLISION FUNCTIONS]===
+ 
+ static RValue builtin_place_free(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("place_free", 2, RValue_makeBool(true));
+ 
+     Runner* runner = ctx->runner;
+@@ -7640,6 +7643,7 @@
+ 
+ // place_empty(x, y) - returns true if no instance (solid or not) overlaps at position (x, y)
+ static RValue builtin_place_empty(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("place_empty", 2, RValue_makeBool(true));
+ 
+     Runner* runner = ctx->runner;
+@@ -7654,6 +7658,7 @@
+ // ===[ Motion Planning ]===
+ 
+ static RValue builtinMpLinearStepCommon(VMContext* ctx, GMLReal goalX, GMLReal goalY, GMLReal stepsize, int32_t objIndex, bool checkall) {
++    METRO_PROFILE_SCOPE(METRO_PROF_PATH);
+     Runner* runner = ctx->runner;
+     Instance* inst = ctx->currentCallFrame->self;
+     if (inst == nullptr) return RValue_makeBool(false);
+@@ -7748,6 +7753,7 @@
+ }
+ 
+ static RValue builtinMpPotentialStepCommon(VMContext* ctx, GMLReal goalX, GMLReal goalY, GMLReal stepsize, int32_t objIndex, bool checkall) {
++    METRO_PROFILE_SCOPE(METRO_PROF_PATH);
+     Runner* runner = ctx->runner;
+     Instance* inst = ctx->currentCallFrame->self;
+     if (inst == nullptr) return RValue_makeBool(false);
+@@ -10586,6 +10592,7 @@
+ }
+ 
+ static void moveBounceCommon(Runner* runner, Instance* inst, bool advanced, bool useall) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     bool didBounce = false;
+     if (!bounceTestFree(runner, inst, inst->x, inst->y, useall)) {
+         inst->x = inst->xprevious;
+@@ -10674,6 +10681,7 @@
+ 
+ // Steps the current instance up to maxdist pixels in "dir" (degrees), stopping the unit before it would collide. useall=true tests all instances, false tests only solids.
+ static void moveContactCommon(Runner* runner, Instance* inst, GMLReal dir, GMLReal maxdist, bool useall) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     int32_t steps = (maxdist <= 0.0) ? 1000 : (int32_t) GMLReal_bankersRound(maxdist);
+     GMLReal rad = dir * (M_PI / 180.0);
+     GMLReal dx = GMLReal_cos(rad);
+@@ -10722,6 +10730,7 @@
+ 
+ // Moves the current instance up to maxdist pixels in "dir" (degrees) until it is no longer colliding (lands in a free spot). The inverse of moveContactCommon: if the current position is already free the instance is not moved. useall=true tests all instances, false tests only solids.
+ static void moveOutsideCommon(Runner* runner, Instance* inst, GMLReal dir, GMLReal maxdist, bool useall) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     int32_t steps = (maxdist <= 0.0) ? 1000 : (int32_t) GMLReal_bankersRound(maxdist);
+     GMLReal rad = dir * (M_PI / 180.0);
+     GMLReal dx = GMLReal_cos(rad);
+@@ -13951,6 +13960,7 @@
+ 
+ // place_meeting(x, y, obj) - returns true if the calling instance would collide with obj at position (x, y)
+ static RValue builtin_place_meeting(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("place_meeting", 3, RValue_makeBool(false));
+ 
+     Runner* runner = ctx->runner;
+@@ -14014,6 +14024,7 @@
+ 
+ // collision_line(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_line(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("collision_line", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14189,6 +14200,7 @@
+ 
+ // collision_rectangle(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("collision_rectangle", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14260,6 +14272,7 @@
+ 
+ // collision_circle(x, y, radius, obj, prec, notme)
+ static RValue builtin_collision_circle(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("collision_circle", 6, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14356,6 +14369,7 @@
+ 
+ // collision_ellipse(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_ellipse(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("collision_ellipse", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14821,6 +14835,7 @@
+ 
+ // collision_point(x, y, obj, prec, notme)
+ static RValue builtin_collision_point(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("collision_point", 5, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14863,6 +14878,7 @@
+ 
+ // instance_place(x, y, obj) - returns colliding instance id at (x, y), or noone
+ static RValue builtin_instance_place(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("instance_place", 3, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14983,6 +14999,7 @@
+ 
+ // instance_position(x, y, obj)
+ static RValue builtin_instance_position(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("instance_position", 3, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -15017,6 +15034,7 @@
+ 
+ // position_meeting(x, y, obj) - returns true if point (x, y) is inside any instance of obj.
+ static RValue builtin_position_meeting(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("position_meeting", 3, RValue_makeBool(false));
+ 
+     Runner* runner = ctx->runner;
+@@ -18892,6 +18910,7 @@
+ // BFS pathfinder: fills `path` with cell-center waypoints from start to goal.
+ // Returns true if a path was found.
+ static RValue builtin_mp_grid_path(VMContext* ctx, RValue* args, int32_t argCount) {
++    METRO_PROFILE_SCOPE(METRO_PROF_PATH);
+     REQUIRE_ARGC_AT_LEAST("mp_grid_path", 7, RValue_makeBool(false));
+     Runner* runner = ctx->runner;
+     MpGrid* mp = mpGridGet(runner, RValue_toInt32(args[0]));

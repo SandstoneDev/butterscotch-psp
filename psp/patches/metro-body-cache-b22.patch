@@ -1,0 +1,49 @@
+--- a/src/collision.h
++++ b/src/collision.h
+@@ -9,6 +9,9 @@
+ 
+ #include "math_compat.h"
+ #include <string.h>
++#ifdef METRO_BODY_CACHE
++#include "metro_body_cache.h"
++#endif
+ #ifdef METRO_PROFILE
+ #include "metro_profile.h"
+ #endif
+@@ -616,6 +619,11 @@
+ 
+     if (0.0001 > GMLReal_fabs(a->imageXscale) || 0.0001 > GMLReal_fabs(a->imageYscale) ||
+         0.0001 > GMLReal_fabs(b->imageXscale) || 0.0001 > GMLReal_fabs(b->imageYscale)) return false;
++#ifdef METRO_BODY_CACHE
++    MetroBodyCacheTicket cache_ticket;
++    bool cached_result;
++    if (MetroBodyCache_lookup(runner,a,b,sprA,sprB,bboxA,bboxB,&cache_ticket,&cached_result)) return cached_result;
++#endif
+     const CollisionPointProbe probeA = Collision_preparePointProbe(sprA, a);
+     const CollisionPointProbe probeB = Collision_preparePointProbe(sprB, b);
+     for (int32_t py = startY; (compatMode ? py <= endY : py < endY); py++) {
+@@ -628,10 +636,24 @@
+ 
+             if (!Collision_probePoint(&probeA, wpx, wpy)) continue;
+             if (!Collision_probePoint(&probeB, wpx, wpy)) continue;
++#ifdef METRO_BODY_CACHE
++            if (cache_ticket.slot < METRO_BODY_CACHE_SLOTS) {
++                uint64_t width=(uint64_t)((int64_t)endX-startX+(compatMode ? 1 : 0));
++                uint64_t cells=(uint64_t)((int64_t)py-startY)*width+(uint64_t)((int64_t)px-startX)+1;
++                MetroBodyCache_record(&cache_ticket,true,cells);
++            }
++#endif
+             return true;
+         }
+     }
+ 
++#ifdef METRO_BODY_CACHE
++    if (cache_ticket.slot < METRO_BODY_CACHE_SLOTS) {
++        uint64_t width=(uint64_t)((int64_t)endX-startX+(compatMode ? 1 : 0));
++        uint64_t height=(uint64_t)((int64_t)endY-startY+(compatMode ? 1 : 0));
++        MetroBodyCache_record(&cache_ticket,false,width*height);
++    }
++#endif
+     return false;
+ }
+ 

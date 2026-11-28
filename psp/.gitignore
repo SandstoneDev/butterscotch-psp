@@ -1,0 +1,31 @@
+# Third-party sources fetched by scripts/setup_deps.sh and build.sh
+/external/
+
+# Everything generated from your game copy - never commit or share
+/out/
+*.win
+*.win.masks.json
+*.t8
+*.audio
+metro-ui.dat
+play.log
+*.flag
+
+# Build products
+/build/
+tools/gmx-compiler/bin/
+tools/gmx-compiler/obj/
+tools/mask-real-check/
+*.PBP
+*.prx
+*.elf
+*.map
+__pycache__/
+*.pyc
+
+# Never: game files, dumps, firmware
+*.gmx
+*.gml
+*.iso
+*.cso
+*.exe

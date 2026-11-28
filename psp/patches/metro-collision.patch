@@ -1,0 +1,168 @@
+--- a/src/instance.h
++++ b/src/instance.h
+@@ -14,6 +14,20 @@
+ 
+ // Forward decl for Instance_structDecRef
+ struct Runner;
++
++typedef struct {
++    float left, right, top, bottom;
++} InstancePlacementBox;
++
++typedef struct {
++    float x, y, imageXscale, imageYscale;
++    GMLReal imageAngle;
++    uint32_t bboxMode, width, height;
++    int32_t marginLeft, marginRight, marginTop, marginBottom;
++    int32_t originX, originY;
++    bool compatibilityMode, ready;
++    InstancePlacementBox box;
++} InstancePlacementCache;
+ 
+ struct Instance {
+     uint32_t instanceId;
+@@ -84,6 +98,8 @@
+     float timelineSpeed; // default 1.0
+     bool timelineLoop;
+     bool timelineRunning;
++
++    InstancePlacementCache placementCache;
+ };
+ 
+ Instance* Instance_create(uint32_t instanceId, int32_t objectIndex, GMLReal x, GMLReal y);
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -7487,6 +7487,8 @@
+ 
+ // ===[ COLLISION FUNCTIONS]===
+ 
++static bool placeFreeAt(Runner* runner, Instance* caller, GMLReal testX, GMLReal testY);
++
+ static RValue builtin_place_free(VMContext* ctx, RValue* args, int32_t argCount) {
+     METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
+     REQUIRE_ARGC_AT_LEAST("place_free", 2, RValue_makeBool(true));
+@@ -7498,36 +7500,7 @@
+     GMLReal testX = RValue_toReal(args[0]);
+     GMLReal testY = RValue_toReal(args[1]);
+ 
+-    // Save current position and temporarily move to test position
+-    GMLReal savedX = caller->x;
+-    GMLReal savedY = caller->y;
+-    caller->x = testX;
+-    caller->y = testY;
+-
+-    InstanceBBox callerBBox = Collision_computeBBox(runner, caller);
+-    bool free = true;
+-
+-    if (callerBBox.valid) {
+-        int32_t instanceCount = (int32_t) arrlen(runner->instances);
+-        repeat(instanceCount, i) {
+-            Instance* other = runner->instances[i];
+-            if (!other->active || !other->solid || other == caller) continue;
+-
+-            InstanceBBox otherBBox = Collision_computeBBox(runner, other);
+-            if (!otherBBox.valid) continue;
+-
+-            if (Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox)) {
+-                free = false;
+-                break;
+-            }
+-        }
+-    }
+-
+-    // Restore original position
+-    caller->x = savedX;
+-    caller->y = savedY;
+-
+-    return RValue_makeBool(free);
++    return RValue_makeBool(placeFreeAt(runner, caller, testX, testY));
+ }
+ 
+ // place_empty(x, y) - returns true if no instance overlaps at position (x, y), checking ALL instances (not just solid)
+@@ -7561,6 +7534,68 @@
+     return empty;
+ }
+ 
++static inline float placementEdge(GMLReal edge) {
++    if (edge > FLT_MAX) return FLT_MAX;
++    if (edge < -FLT_MAX) return -FLT_MAX;
++    return (float) edge;
++}
++
++static inline InstancePlacementBox placementBox(InstanceBBox bbox) {
++    return (InstancePlacementBox) {
++        .left = placementEdge(bbox.left), .right = placementEdge(bbox.right),
++        .top = placementEdge(bbox.top), .bottom = placementEdge(bbox.bottom),
++    };
++}
++
++static inline bool placementAnglesEqual(const GMLReal* a, const GMLReal* b) {
++    uint64_t aBits = 0, bBits = 0;
++    memcpy(&aBits, a, sizeof(*a));
++    memcpy(&bBits, b, sizeof(*b));
++    return aBits == bBits;
++}
++
++static inline bool placeOverlapsSolid(Runner* runner, Instance* caller, InstanceBBox callerBBox, const InstancePlacementBox* query, Instance* other) {
++    Sprite* sprite = Collision_getSprite(runner->dataWin, other);
++    if (sprite == nullptr) return false;
++
++    // The solid scan reads live geometry even when the spatial grid is stale.
++    // Include the sprite's bounds and origin because scripts can edit them in place.
++    InstancePlacementCache* cache = &other->placementCache;
++    bool cacheHit = cache->ready &&
++        cache->x == other->x && cache->y == other->y &&
++        cache->imageXscale == other->imageXscale && cache->imageYscale == other->imageYscale &&
++        placementAnglesEqual(&cache->imageAngle, &other->imageAngle) &&
++        cache->bboxMode == sprite->bboxMode && cache->width == sprite->width && cache->height == sprite->height &&
++        cache->marginLeft == sprite->marginLeft && cache->marginRight == sprite->marginRight &&
++        cache->marginTop == sprite->marginTop && cache->marginBottom == sprite->marginBottom &&
++        cache->originX == sprite->originX && cache->originY == sprite->originY &&
++        cache->compatibilityMode == runner->collisionCompatibilityMode;
++
++    InstanceBBox otherBBox;
++    if (!cacheHit) {
++        otherBBox = Collision_computeBBox(runner, other);
++        *cache = (InstancePlacementCache) {
++            .x = other->x, .y = other->y,
++            .imageXscale = other->imageXscale, .imageYscale = other->imageYscale,
++            .imageAngle = other->imageAngle,
++            .bboxMode = sprite->bboxMode, .width = sprite->width, .height = sprite->height,
++            .marginLeft = sprite->marginLeft, .marginRight = sprite->marginRight,
++            .marginTop = sprite->marginTop, .marginBottom = sprite->marginBottom,
++            .originX = sprite->originX, .originY = sprite->originY,
++            .compatibilityMode = runner->collisionCompatibilityMode, .ready = true,
++            .box = placementBox(otherBBox),
++        };
++    }
++
++    // Clamping and conversion are monotonic, but distinct edges can map to
++    // the same float. A NaN edge cannot prove separation either.
++    if (cache->box.right < query->left || query->right < cache->box.left ||
++        cache->box.bottom < query->top || query->bottom < cache->box.top) return false;
++
++    if (cacheHit) otherBBox = Collision_computeBBox(runner, other);
++    return Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox);
++}
++
+ // placeFreeAt - returns true if no SOLID instance overlaps at position (x, y)
+ static bool placeFreeAt(Runner* runner, Instance* caller, GMLReal testX, GMLReal testY) {
+     GMLReal savedX = caller->x;
+@@ -7572,15 +7607,13 @@
+     bool free = true;
+ 
+     if (callerBBox.valid) {
++        InstancePlacementBox query = placementBox(callerBBox);
+         int32_t instanceCount = (int32_t) arrlen(runner->instances);
+         repeat(instanceCount, i) {
+             Instance* other = runner->instances[i];
+             if (!other->active || !other->solid || other == caller) continue;
+ 
+-            InstanceBBox otherBBox = Collision_computeBBox(runner, other);
+-            if (!otherBBox.valid) continue;
+-
+-            if (Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox)) {
++            if (placeOverlapsSolid(runner, caller, callerBBox, &query, other)) {
+                 free = false;
+                 break;
+             }

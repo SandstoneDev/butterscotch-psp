@@ -1,0 +1,398 @@
+--- a/src/instance.h
++++ b/src/instance.h
+@@ -100,6 +100,8 @@
+     bool timelineRunning;
+ 
+     InstancePlacementCache placementCache;
++    uint32_t placementBlockerSlot; // Index plus one in the live runner instance list.
++    bool spatialGridUntracked; // Room transition cleared cells while the old grid still exists.
+ };
+ 
+ Instance* Instance_create(uint32_t instanceId, int32_t objectIndex, GMLReal x, GMLReal y);
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -1655,6 +1655,7 @@
+ #endif
+ 
+             // The spatial grid is recreated per room, so any cell coordinates the instance was tracking belong to the old grid and must not be reused.
++            inst->spatialGridUntracked |= arrlen(inst->collisionCells) != 0;
+             arrsetlen(inst->collisionCells, 0);
+             inst->spatialGridDirty = false;
+ 
+--- a/src/runner.h
++++ b/src/runner.h
+@@ -905,6 +905,7 @@
+ 
+     // GMS legacy (pre 2022.1) collision behavior: AABB overlap treats touching edges as overlap.
+     bool collisionCompatibilityMode;
++    bool metroPlacementGridEnabled;
+ 
+     // GameMaker surface "stack".
+     int32_t surfaceStack[MAX_SURFACES];
+--- a/src/spatial_grid.c
++++ b/src/spatial_grid.c
+@@ -33,54 +33,55 @@
+     free(grid);
+ }
+ 
+-void SpatialGrid_removeInstance(SpatialGrid* grid, Instance* instance) {
+-    int32_t totalCells = (int32_t)grid->gridWidth * (int32_t)grid->gridHeight;
++static bool removeFromCell(Instance** cell, const Instance* instance) {
++    int32_t originalLen = (int32_t)arrlen(cell);
++    int32_t len = originalLen;
++    for (int32_t i = 0; i < len;) {
++        if (cell[i] != instance) {
++            i++;
++            continue;
++        }
++        --len;
++        if (i < len) memmove(cell + i, cell + i + 1, (size_t)(len - i) * sizeof(*cell));
++    }
++    if (len == originalLen) return false;
++    arrsetlen(cell, len);
++    return true;
++}
++
++static void removeInstance(SpatialGrid* grid, Instance* instance, bool cleanup) {
+     bool removedAny = false;
++    bool scanAll = instance->spatialGridUntracked || (cleanup && !arrlen(instance->collisionCells));
++    repeat(arrlen(instance->collisionCells), i) {
++        uint32_t coordinates = instance->collisionCells[i];
++        int32_t x = SpatialGrid_unpackGridX(coordinates);
++        int32_t y = SpatialGrid_unpackGridY(coordinates);
++        if (x >= grid->gridWidth || y >= grid->gridHeight) {
++            scanAll = true;
++            continue;
++        }
++        bool removed = removeFromCell(grid->grid[SpatialGrid_cellIndex(grid, x, y)], instance);
++        removedAny |= removed;
++        scanAll |= !removed;
++    }
+ 
+-    // First remove from any cells named in this instance's cached tracking data.
+-    repeat(arrlen(instance->collisionCells), i) {
+-        uint32_t gridCoordinates = instance->collisionCells[i];
+-        int32_t gridX = SpatialGrid_unpackGridX(gridCoordinates);
+-        int32_t gridY = SpatialGrid_unpackGridY(gridCoordinates);
+-        int32_t cellIndex = SpatialGrid_cellIndex(grid, gridX, gridY);
+-        if (cellIndex < 0 || cellIndex >= totalCells) continue;
+-
+-        Instance** cell = grid->grid[cellIndex];
+-        int32_t cellLen = (int32_t) arrlen(cell);
+-        for (int32_t j = 0; j < cellLen;) {
+-            if (cell[j] == instance) {
+-                if (j < cellLen - 1) memmove(&cell[j], &cell[j + 1], (size_t) (cellLen - 1 - j) * sizeof(Instance*));
+-                arrsetlen(cell, cellLen - 1);
+-                removedAny = true;
+-                cellLen--;
+-            } else {
+-                j++;
+-            }
++    // Keep the defensive sweep when teardown lacks a cell list or a room
++    // transition cleared the list before retiring the grid.
++    if (scanAll) {
++        int32_t totalCells = (int32_t)grid->gridWidth * (int32_t)grid->gridHeight;
++        repeat(totalCells, i) {
++            removedAny |= removeFromCell(grid->grid[i], instance);
+         }
+     }
+-
+-    // Some room transitions and destructions can leave stale grid entries even when
+-    // collisionCells was cleared or never populated for the current grid. Fall back to
+-    // a full-grid scan so the instance pointer is not left dangling in the spatial hash.
+-    repeat(totalCells, cellIndex) {
+-        Instance** cell = grid->grid[cellIndex];
+-        int32_t cellLen = (int32_t) arrlen(cell);
+-        for (int32_t j = 0; j < cellLen;) {
+-            if (cell[j] == instance) {
+-                if (j < cellLen - 1) memmove(&cell[j], &cell[j + 1], (size_t) (cellLen - 1 - j) * sizeof(Instance*));
+-                arrsetlen(cell, cellLen - 1);
+-                removedAny = true;
+-                cellLen--;
+-            } else {
+-                j++;
+-            }
+-        }
+-    }
+-
++    instance->spatialGridUntracked = false;
+     if (removedAny) {
+         arrsetlen(instance->collisionCells, 0);
+         instance->spatialGridDirty = false;
+     }
++}
++
++void SpatialGrid_removeInstance(SpatialGrid* grid, Instance* instance) {
++    removeInstance(grid, instance, true);
+ }
+ 
+ void SpatialGrid_syncGrid(Runner* runner, SpatialGrid* grid) {
+@@ -103,7 +104,7 @@
+         instance->spatialGridDirty = false;
+ 
+         // Remove from old cells
+-        SpatialGrid_removeInstance(grid, instance);
++        removeInstance(grid, instance, false);
+ 
+         InstanceBBox bbox = Collision_computeBBox(runner, instance);
+ 
+@@ -112,6 +113,8 @@
+         if (!bbox.valid)
+             continue;
+ 
++        if (!grid->placementUnsafe && !SpatialGrid_canIndexPlacement(bbox.left, bbox.top, bbox.right, bbox.bottom))
++            grid->placementUnsafe = true;
+         SpatialGridRange range = SpatialGrid_computeCellRange(grid, bbox.left, bbox.top, bbox.right, bbox.bottom);
+ 
+         for (int32_t gx = range.minGridX; range.maxGridX >= gx; gx++) {
+@@ -125,6 +128,7 @@
+     }
+ 
+     arrsetlen(grid->dirtyInstances, 0);
++    grid->populated = true;
+ }
+ 
+ void SpatialGrid_markInstanceAsDirty(SpatialGrid* grid, Instance* dirtyInstance) {
+--- a/src/spatial_grid.h
++++ b/src/spatial_grid.h
+@@ -19,6 +19,7 @@
+     // The "end" of the grid is a stb_ds array
+     int16_t gridWidth;
+     int16_t gridHeight;
++    bool populated, placementUnsafe;
+     int32_t* dirtyInstances;
+     // Flat 2D grid of Instance* stb_ds arrays
+     Instance*** grid;
+@@ -46,6 +47,12 @@
+     uint16_t maxGridX;
+     uint16_t maxGridY;
+ } SpatialGridRange;
++
++// The original cell conversion narrows to int16_t before clamping.
++static inline bool SpatialGrid_canIndexPlacement(GMLReal left, GMLReal top, GMLReal right, GMLReal bottom) {
++    return left >= -1048576 && left <= right && right <= 1048576 &&
++           top >= -1048576 && top <= bottom && bottom <= 1048576;
++}
+ 
+ static inline SpatialGridRange SpatialGrid_computeCellRange(SpatialGrid* grid, GMLReal left, GMLReal top, GMLReal right, GMLReal bottom) {
+     int16_t minGridX = (int16_t) (left / SPATIAL_GRID_CELL_SIZE);
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -7490,7 +7490,7 @@
+ static bool placeFreeAt(Runner* runner, Instance* caller, GMLReal testX, GMLReal testY);
+ 
+ static RValue builtin_place_free(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_PLACE_FREE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("place_free", 2, RValue_makeBool(true));
+ 
+     Runner* runner = ctx->runner;
+@@ -7596,6 +7596,58 @@
+     return Collision_instancesOverlapPrecise(runner, caller, other, callerBBox, otherBBox);
+ }
+ 
++static bool isPlacementSolid(const Instance* other, const Instance* caller) {
++    return other != nullptr && other != caller && other->active && other->solid;
++}
++
++static bool placeFreeScan(Runner* runner, Instance* caller, InstanceBBox bbox,
++                          const InstancePlacementBox* query) {
++    int32_t instanceCount = (int32_t)arrlen(runner->instances);
++    uint32_t slot = caller->placementBlockerSlot;
++    int32_t hintIndex = slot && slot <= (uint32_t)instanceCount ? (int32_t)slot - 1 : -1;
++    Instance* hint = hintIndex >= 0 ? runner->instances[hintIndex] : nullptr;
++
++    // Repeated wall probes often hit the same obstacle. A reused list slot is
++    // still safe because the live instance must pass the original precise test.
++    if (isPlacementSolid(hint, caller) && placeOverlapsSolid(runner, caller, bbox, query, hint))
++        return false;
++    repeat(instanceCount, i) {
++        if (i == hintIndex) continue;
++        Instance* other = runner->instances[i];
++        if (isPlacementSolid(other, caller) && placeOverlapsSolid(runner, caller, bbox, query, other)) {
++            caller->placementBlockerSlot = (uint32_t)i + 1;
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool placeFreeGrid(Runner* runner, Instance* caller, InstanceBBox bbox,
++                          const InstancePlacementBox* query) {
++    SpatialGrid* grid = runner->spatialGrid;
++    SpatialGridRange range = SpatialGrid_computeCellRange(grid, bbox.left, bbox.top, bbox.right, bbox.bottom);
++    for (int32_t y = range.minGridY; y <= range.maxGridY; y++) {
++        for (int32_t x = range.minGridX; x <= range.maxGridX; x++) {
++            Instance** cell = grid->grid[SpatialGrid_cellIndex(grid, x, y)];
++            repeat(arrlen(cell), i) {
++                Instance* other = cell[i];
++                if (isPlacementSolid(other, caller) && !other->spatialGridDirty &&
++                    placeOverlapsSolid(runner, caller, bbox, query, other)) return false;
++            }
++        }
++    }
++
++    // The shared grid may still store old positions for moving and newly
++    // created instances. Check their live geometry without synchronizing or
++    // changing the order that instance_place sees in the shared grid.
++    repeat(arrlen(grid->dirtyInstances), i) {
++        Instance* other = hmget(runner->instancesById, grid->dirtyInstances[i]);
++        if (isPlacementSolid(other, caller) && other->spatialGridDirty &&
++            placeOverlapsSolid(runner, caller, bbox, query, other)) return false;
++    }
++    return true;
++}
++
+ // placeFreeAt - returns true if no SOLID instance overlaps at position (x, y)
+ static bool placeFreeAt(Runner* runner, Instance* caller, GMLReal testX, GMLReal testY) {
+     GMLReal savedX = caller->x;
+@@ -7603,21 +7655,18 @@
+     caller->x = testX;
+     caller->y = testY;
+ 
+-    InstanceBBox callerBBox = Collision_computeBBox(runner, caller);
++    InstanceBBox bbox = Collision_computeBBox(runner, caller);
+     bool free = true;
+-
+-    if (callerBBox.valid) {
+-        InstancePlacementBox query = placementBox(callerBBox);
+-        int32_t instanceCount = (int32_t) arrlen(runner->instances);
+-        repeat(instanceCount, i) {
+-            Instance* other = runner->instances[i];
+-            if (!other->active || !other->solid || other == caller) continue;
+-
+-            if (placeOverlapsSolid(runner, caller, callerBBox, &query, other)) {
+-                free = false;
+-                break;
+-            }
+-        }
++    if (bbox.valid) {
++        InstancePlacementBox query = placementBox(bbox);
++        // Grid coordinates use signed 16-bit cells. Leave outliers and invalid
++        // numbers on the live full-scan path.
++        SpatialGrid* grid = runner->spatialGrid;
++        bool useGrid = runner->metroPlacementGridEnabled && grid != nullptr && grid->populated &&
++                       !grid->placementUnsafe &&
++                       SpatialGrid_canIndexPlacement(bbox.left, bbox.top, bbox.right, bbox.bottom);
++        free = useGrid ? placeFreeGrid(runner, caller, bbox, &query)
++                       : placeFreeScan(runner, caller, bbox, &query);
+     }
+ 
+     caller->x = savedX;
+@@ -7676,7 +7725,7 @@
+ 
+ // place_empty(x, y) - returns true if no instance (solid or not) overlaps at position (x, y)
+ static RValue builtin_place_empty(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_PLACE_EMPTY, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("place_empty", 2, RValue_makeBool(true));
+ 
+     Runner* runner = ctx->runner;
+@@ -10625,7 +10674,7 @@
+ }
+ 
+ static void moveBounceCommon(Runner* runner, Instance* inst, bool advanced, bool useall) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(useall ? METRO_COL_MOVE_BOUNCE_ALL : METRO_COL_MOVE_BOUNCE_SOLID, inst);
+     bool didBounce = false;
+     if (!bounceTestFree(runner, inst, inst->x, inst->y, useall)) {
+         inst->x = inst->xprevious;
+@@ -10714,7 +10763,7 @@
+ 
+ // Steps the current instance up to maxdist pixels in "dir" (degrees), stopping the unit before it would collide. useall=true tests all instances, false tests only solids.
+ static void moveContactCommon(Runner* runner, Instance* inst, GMLReal dir, GMLReal maxdist, bool useall) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(useall ? METRO_COL_MOVE_CONTACT_ALL : METRO_COL_MOVE_CONTACT_SOLID, inst);
+     int32_t steps = (maxdist <= 0.0) ? 1000 : (int32_t) GMLReal_bankersRound(maxdist);
+     GMLReal rad = dir * (M_PI / 180.0);
+     GMLReal dx = GMLReal_cos(rad);
+@@ -10763,7 +10812,7 @@
+ 
+ // Moves the current instance up to maxdist pixels in "dir" (degrees) until it is no longer colliding (lands in a free spot). The inverse of moveContactCommon: if the current position is already free the instance is not moved. useall=true tests all instances, false tests only solids.
+ static void moveOutsideCommon(Runner* runner, Instance* inst, GMLReal dir, GMLReal maxdist, bool useall) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(useall ? METRO_COL_MOVE_OUTSIDE_ALL : METRO_COL_MOVE_OUTSIDE_SOLID, inst);
+     int32_t steps = (maxdist <= 0.0) ? 1000 : (int32_t) GMLReal_bankersRound(maxdist);
+     GMLReal rad = dir * (M_PI / 180.0);
+     GMLReal dx = GMLReal_cos(rad);
+@@ -13993,7 +14042,7 @@
+ 
+ // place_meeting(x, y, obj) - returns true if the calling instance would collide with obj at position (x, y)
+ static RValue builtin_place_meeting(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_PLACE_MEETING, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("place_meeting", 3, RValue_makeBool(false));
+ 
+     Runner* runner = ctx->runner;
+@@ -14057,7 +14106,7 @@
+ 
+ // collision_line(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_line(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_LINE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("collision_line", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14233,7 +14282,7 @@
+ 
+ // collision_rectangle(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_RECTANGLE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("collision_rectangle", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14305,7 +14354,7 @@
+ 
+ // collision_circle(x, y, radius, obj, prec, notme)
+ static RValue builtin_collision_circle(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_CIRCLE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("collision_circle", 6, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14402,7 +14451,7 @@
+ 
+ // collision_ellipse(x1, y1, x2, y2, obj, prec, notme)
+ static RValue builtin_collision_ellipse(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_ELLIPSE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("collision_ellipse", 7, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14868,7 +14917,7 @@
+ 
+ // collision_point(x, y, obj, prec, notme)
+ static RValue builtin_collision_point(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_POINT, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("collision_point", 5, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -14911,7 +14960,7 @@
+ 
+ // instance_place(x, y, obj) - returns colliding instance id at (x, y), or noone
+ static RValue builtin_instance_place(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_INSTANCE_PLACE, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("instance_place", 3, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -15032,7 +15081,7 @@
+ 
+ // instance_position(x, y, obj)
+ static RValue builtin_instance_position(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_INSTANCE_POSITION, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("instance_position", 3, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+ 
+     Runner* runner = ctx->runner;
+@@ -15067,7 +15116,7 @@
+ 
+ // position_meeting(x, y, obj) - returns true if point (x, y) is inside any instance of obj.
+ static RValue builtin_position_meeting(VMContext* ctx, RValue* args, int32_t argCount) {
+-    METRO_PROFILE_SCOPE(METRO_PROF_COLLISION);
++    METRO_COLLISION_SCOPE(METRO_COL_POSITION_MEETING, ctx->currentCallFrame->self);
+     REQUIRE_ARGC_AT_LEAST("position_meeting", 3, RValue_makeBool(false));
+ 
+     Runner* runner = ctx->runner;

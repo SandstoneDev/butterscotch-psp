@@ -1,0 +1,316 @@
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -251,6 +251,7 @@
+     int32_t drawFont;    // default -1 (no font)
+     int32_t drawHalign;  // 0=left, 1=center, 2=right
+     int32_t drawValign;  // 0=top, 1=middle, 2=bottom
++    bool skipFilledEllipseFallback; // Backend discards the fallback triangle fan.
+     int32_t circlePrecision; // segments used by draw_circle/draw_ellipse, clamped to [4, 64] and rounded down to multiple of 4. Default 24.
+     //It's The Simplest Way I Found To Restore Previous Thingies For Rendering SORRY
+     Matrix4f previousViewMatrix; //when you go fix the Legacy OpenGL renderer, please remove this, as we don't need this anymore I hope
+@@ -810,6 +811,7 @@
+ // draw_circle/draw_ellipse helper: approximates the shape as a polygon with "circlePrecision" segments.
+ // Filled: triangle fan from center (center = col1, perimeter = col2). Outline: line strip around the perimeter.
+ static inline void Renderer_drawEllipseColor(Renderer* renderer, float cx, float cy, float rx, float ry, uint32_t col1, uint32_t col2, bool outline) {
++    if (!outline && renderer->skipFilledEllipseFallback) return;
+     int32_t segments = Renderer_normalizeCirclePrecision(renderer->circlePrecision);
+     if (4 > segments) segments = 4;
+ 
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -3,6 +3,7 @@
+ 
+ #include "vm_builtins.h"
+ #include "binary_utils.h"
++#include "sha1.h"
+ #include "physics/physics.h"
+ #include "data_win.h"
+ #include "instance.h"
+@@ -487,9 +488,156 @@
+     return true;
+ }
+ 
++static bool metroCodeDigestMatches(const DataWin* data, const CodeEntry* code, uint32_t length,
++                                   const uint8_t expected[20]) {
++    if (!code->present || !code->name || code->offset || code->argumentsCount || code->length != length ||
++        code->bytecodeAbsoluteOffset < data->bytecodeBufferBase ||
++        (uint64_t)code->bytecodeAbsoluteOffset + length > data->fileSize) return false;
++    SHA1_CTX sha;
++    uint8_t digest[20];
++    SHA1Init(&sha);
++    SHA1Update(&sha, data->bytecodeBuffer + (code->bytecodeAbsoluteOffset - data->bytecodeBufferBase), length);
++    SHA1Final(digest, &sha);
++    return !memcmp(digest, expected, sizeof(digest));
++}
++
++static const Variable* metroDrawVariableAt(const DataWin* data, const uint8_t* bytes, unsigned operand) {
++    uint32_t word = BinaryUtils_readUint32(bytes + operand);
++    uint32_t index = word & 0x07ffffffu;
++    return (word >> 27) == (VARTYPE_NORMAL >> 3) && index < data->vari.variableCount
++        ? &data->vari.variables[index] : nullptr;
++}
++
++static bool metroDrawVariableMatches(VMContext* vm, const uint8_t* bytes, unsigned operand, const char* name) {
++    const Variable* var = metroDrawVariableAt(vm->dataWin, bytes, operand);
++    if (!var || !var->name || strcmp(var->name, name)) return false;
++    if (!strcmp(name, "light") || !strcmp(name, "lastsprite") || !strcmp(name, "nothing"))
++        return var->varID >= 0 && var->varID == VM_getOrAllocateVarID(vm, name);
++    return var->varID == VARIABLE_BUILTIN && var->builtinVarId == VMBuiltins_resolveBuiltinVarId(name);
++}
++
++typedef struct {
++    uint16_t operand;
++    const char* name;
++} MetroEnemyDrawRef;
++
++static bool metroEnemyDrawReferencesMatch(VMContext* vm, const uint8_t* bytes, int32_t searchCode) {
++    static const MetroEnemyDrawRef variables[] = {
++        {4, "sprite_index"},
++        {24, "lastsprite"},
++        {32, "sprite_index"},
++        {40, "light"},
++        {60, "light"},
++        {76, "light"},
++        {176, "light"},
++        {188, "y"},
++        {196, "x"},
++        {236, "sprite_index"},
++        {264, "nothing"},
++        {300, "direction"},
++        {308, "image_yscale"},
++        {316, "image_xscale"},
++        {324, "y"},
++        {340, "x"},
++        {356, "image_index"},
++        {392, "image_alpha"},
++        {400, "image_blend"},
++        {408, "direction"},
++        {416, "image_yscale"},
++        {424, "image_xscale"},
++        {432, "y"},
++        {440, "x"},
++        {448, "image_index"},
++        {508, "direction"},
++        {516, "image_yscale"},
++        {524, "image_xscale"},
++        {532, "y"},
++        {548, "x"},
++        {564, "image_index"},
++        {572, "sprite_index"},
++        {592, "image_alpha"},
++        {600, "image_blend"},
++        {608, "direction"},
++        {616, "image_yscale"},
++        {624, "image_xscale"},
++        {632, "y"},
++        {640, "x"},
++        {648, "image_index"},
++        {656, "sprite_index"},
++        {700, "sprite_index"},
++        {708, "lastsprite"},
++    };
++    static const MetroEnemyDrawRef calls[] = {
++        {92, "draw_set_blend_mode"},
++        {144, "make_color_hsv"},
++        {164, "random"},
++        {204, "draw_circle_color"},
++        {224, "draw_set_blend_mode"},
++        {244, "scrIsSearching"},
++        {380, "draw_sprite_ext"},
++        {472, "draw_sprite_ext"},
++        {580, "draw_sprite_ext"},
++        {664, "draw_sprite_ext"},
++        {688, "draw_set_color"},
++    };
++    for (unsigned i = 0; i < sizeof(variables) / sizeof(*variables); i++) {
++        if (!metroDrawVariableMatches(vm, bytes, variables[i].operand, variables[i].name)) return false;
++    }
++    for (unsigned i = 0; i < sizeof(calls) / sizeof(*calls); i++) {
++        uint32_t ref = BinaryUtils_readUint32(bytes + calls[i].operand);
++        if (ref >= vm->funcCallCacheCount) return false;
++        const FuncCallCache* call = &vm->funcCallCache[ref];
++        if (!strcmp(calls[i].name, "scrIsSearching")) {
++            if (call->builtin || call->scriptCodeIndex != searchCode) return false;
++        } else {
++            BuiltinFunc expected = VM_findBuiltin(vm, calls[i].name);
++            if (!expected || call->builtin != (void*)expected) return false;
++        }
++    }
++    return true;
++}
++
++static void detectMetroEnemyDraw(Runner* runner) {
++    static const uint8_t drawHash[20] = {
++        0x85,0xa1,0xca,0x7e,0x70,0x2d,0x50,0x85,0xb9,0x34,0x82,0xac,0x3a,0x25,0x91,0x2c,0xb4,0x23,0xc8,0x52,
++    };
++    static const uint8_t searchHash[20] = {
++        0xf7,0x26,0x81,0xd7,0xcc,0x04,0x3e,0x7a,0xa9,0x04,0x42,0x5b,0x47,0xad,0x71,0x44,0xb2,0x74,0xc3,0x4b,
++    };
++    const DataWin* data = runner->dataWin;
++    VMContext* vm = runner->vmContext;
++    int32_t searchCode = -1;
++    for (uint32_t i = 0; i < data->code.count; i++) {
++        const CodeEntry* code = &data->code.entries[i];
++        if (!code->name || strcmp(code->name, "gml_Script_scrIsSearching") ||
++            !metroCodeDigestMatches(data, code, 460, searchHash)) continue;
++        const uint8_t* bytes = data->bytecodeBuffer + (code->bytecodeAbsoluteOffset - data->bytecodeBufferBase);
++        for (unsigned offset = 4; offset < 448; offset += 32)
++            if (!metroDrawVariableMatches(vm, bytes, offset, "argument0")) return;
++        searchCode = (int32_t)i;
++        break;
++    }
++    if (searchCode < 0) return;
++    for (uint32_t i = 0; i < data->code.count; i++) {
++        const CodeEntry* code = &data->code.entries[i];
++        if (!code->name) continue;
++        bool melee = !strcmp(code->name, "gml_Object_objEnemyMelee_Draw_0");
++        bool stationary = !strcmp(code->name, "gml_Object_objEnemyMeleeStationary_Draw_0");
++        if ((!melee && !stationary) || !metroCodeDigestMatches(data, code, 712, drawHash)) continue;
++        const uint8_t* bytes = data->bytecodeBuffer + (code->bytecodeAbsoluteOffset - data->bytecodeBufferBase);
++        if (metroEnemyDrawReferencesMatch(vm, bytes, searchCode)) {
++            runner->metroDrawFastEnemyCode[stationary ? 1 : 0] = (int32_t)i;
++            runner->metroEnemyLightVar = VM_getOrAllocateVarID(vm, "light");
++            runner->metroEnemyLastSpriteVar = VM_getOrAllocateVarID(vm, "lastsprite");
++            runner->metroEnemyNothingVar = VM_getOrAllocateVarID(vm, "nothing");
++        }
++    }
++}
++
+ static void detectMetroDrawFastPath(Runner* runner) {
+     runner->metroDrawFastSolidCode = -1;
+     runner->metroDrawFastWallCode = -1;
++    runner->metroDrawFastEnemyCode[0] = runner->metroDrawFastEnemyCode[1] = -1;
+     const DataWin* data = runner->dataWin;
+     if (data->gen8.wadVersion != 16 || !data->bytecodeBuffer) return;
+ 
+@@ -497,6 +645,8 @@
+ #if defined(ENABLE_VM_TRACING) || defined(ENABLE_VM_GML_PROFILER) || defined(ENABLE_VM_OPCODE_PROFILER)
+     return;
+ #endif
++
++    detectMetroEnemyDraw(runner);
+ 
+     const size_t shadowBytes = sizeof(metroDrawShadow) / sizeof(*metroDrawShadow) * sizeof(uint32_t);
+     const size_t spriteBytes = sizeof(metroDrawSprite) / sizeof(*metroDrawSprite) * sizeof(uint32_t);
+@@ -542,6 +692,71 @@
+     drawMetroInstanceSprite(renderer, inst, inst->x, inst->y, color, inst->imageAlpha);
+ }
+ 
++static bool metroEnemyIsSearching(int32_t sprite) {
++    // The exact scrIsSearching bytecode was verified at runner startup.
++    return (sprite >= 402 && sprite <= 409) || sprite == 449 ||
++           (sprite >= 460 && sprite <= 463) || sprite == 483;
++}
++
++static void drawMetroEnemyPair(Renderer* renderer, const Instance* inst, int32_t spriteIndex,
++                               int32_t frame, uint32_t color) {
++    int32_t item = Renderer_resolveTPAGIndex(renderer->dataWin, spriteIndex, frame);
++    if (item < 0) return;
++    const Sprite* sprite = &renderer->dataWin->sprt.sprites[spriteIndex];
++    float shadowX = (float)((GMLReal)inst->x + 1);
++    float shadowY = (float)((GMLReal)inst->y + 1);
++    float angle = (float)inst->direction;
++    if (sprite->nineSliceEnabled && (inst->imageXscale != 1.0f || inst->imageYscale != 1.0f)) {
++        Renderer_drawSpriteExt(renderer, spriteIndex, frame, shadowX, shadowY, inst->imageXscale,
++                               inst->imageYscale, angle, 0, 0.5f);
++        Renderer_drawSpriteExt(renderer, spriteIndex, frame, inst->x, inst->y, inst->imageXscale,
++                               inst->imageYscale, angle, color, inst->imageAlpha);
++        return;
++    }
++    renderer->vtable->drawSprite(renderer, item, shadowX, shadowY, (float)sprite->originX,
++                                (float)sprite->originY, inst->imageXscale, inst->imageYscale, angle, 0, 0.5f);
++    renderer->vtable->drawSprite(renderer, item, inst->x, inst->y, (float)sprite->originX,
++                                (float)sprite->originY, inst->imageXscale, inst->imageYscale, angle,
++                                color, inst->imageAlpha);
++}
++
++static void drawMetroEnemy(Runner* runner, Instance* inst, RValue light) {
++    VMContext* vm = runner->vmContext;
++    Renderer* renderer = runner->renderer;
++    if (inst->spriteIndex == 712) {
++        RValue last = Instance_getSelfVar(inst, runner->metroEnemyLastSpriteVar);
++        VMBuiltins_setVariable(vm, inst, BUILTIN_VAR_SPRITE_INDEX, "sprite_index", last, -1);
++    }
++    if (light.real > runner->mathEpsilon) {
++        light.real -= 1;
++        light.gmlStackType = GML_TYPE_VARIABLE;
++        Instance_setSelfVar(inst, runner->metroEnemyLightVar, light);
++    }
++
++    if (!renderer->skipFilledEllipseFallback)
++        renderer->vtable->gpuSetBlendMode(renderer, bm_add);
++    uint32_t noise = Random_nextUInt32(&runner->random);
++    if (!renderer->skipFilledEllipseFallback) {
++        GMLReal radius = 48 + ((GMLReal)noise / (GMLReal)BS_RAND_MAX) * 6 + light.real;
++        Renderer_drawCircleColor(renderer, inst->x, inst->y, (float)radius, 0x1e1e1e, 0, false);
++    }
++    renderer->vtable->gpuSetBlendMode(renderer, bm_normal);
++
++    int32_t frame = (int32_t)inst->imageIndex;
++    uint32_t color = RValue_toColour(RValue_makeReal((GMLReal)inst->imageBlend));
++    if (metroEnemyIsSearching(inst->spriteIndex)) {
++        Instance_setSelfVar(inst, runner->metroEnemyNothingVar, RValue_makeReal(1));
++    } else {
++        int32_t legsFrame = (int32_t)((GMLReal)inst->imageIndex * 2);
++        drawMetroEnemyPair(renderer, inst, 341, legsFrame < 0 ? frame : legsFrame, color);
++    }
++    drawMetroEnemyPair(renderer, inst, inst->spriteIndex, frame, color);
++    renderer->drawColor = 0xffffff;
++    RValue last = RValue_makeReal((GMLReal)inst->spriteIndex);
++    last.gmlStackType = GML_TYPE_VARIABLE;
++    Instance_setSelfVar(inst, runner->metroEnemyLastSpriteVar, last);
++}
++
+ // Executes an already-resolved event handler (see findEventCodeIdAndOwner) and verified codeId >= 0.
+ static void Runner_executeResolvedEvent(Runner* runner, Instance* instance, Instance* other, int32_t eventType, int32_t eventSubtype, int32_t codeId, int32_t ownerObjectIndex) {
+     if (isEventBlockedByPendingRoom(runner, instance, eventType) || runner->shouldExit)
+@@ -553,17 +768,31 @@
+     vm->actionRelativeFlag = false;
+ 
+     if (eventType == EVENT_DRAW && eventSubtype == DRAW_NORMAL && runner->metroDrawFastPathEnabled &&
+-        vm->currentCallFrame == nullptr && instance != nullptr && other == nullptr &&
+-        (codeId == runner->metroDrawFastSolidCode || codeId == runner->metroDrawFastWallCode)) {
++        vm->currentCallFrame == nullptr && instance != nullptr && other == nullptr) {
++        bool solid = codeId == runner->metroDrawFastSolidCode;
++        bool wall = codeId == runner->metroDrawFastWallCode;
++        bool enemy = false;
++        RValue light = RValue_makeUndefined();
++        if (runner->renderer &&
++            (codeId == runner->metroDrawFastEnemyCode[0] || codeId == runner->metroDrawFastEnemyCode[1])) {
++            light = Instance_getSelfVar(instance, runner->metroEnemyLightVar);
++            // Keep the VM's general coercions and comparison on unusual values.
++            enemy = light.type == RVALUE_REAL && isfinite(light.real) &&
++                    runner->mathEpsilon >= 0 && runner->mathEpsilon < 1 &&
++                    instance->imageIndex >= -1073741824.0 && instance->imageIndex < 1073741824.0;
++        }
++        if (solid || wall || enemy) {
+ #ifdef METRO_PROFILE
+-        bool sampled = MetroProf_enterNativeDraw(instance->objectIndex, ownerObjectIndex, DRAW_NORMAL);
++            bool sampled = MetroProf_enterNativeDraw(instance->objectIndex, ownerObjectIndex, DRAW_NORMAL);
+ #endif
+-        drawMetroInstance(runner, instance, codeId == runner->metroDrawFastSolidCode);
++            if (enemy) drawMetroEnemy(runner, instance, light);
++            else drawMetroInstance(runner, instance, solid);
+ #ifdef METRO_PROFILE
+-        if (sampled) MetroProf_end();
++            if (sampled) MetroProf_end();
+ #endif
+-        vm->actionRelativeFlag = savedActionRelativeFlag;
+-        return;
++            vm->actionRelativeFlag = savedActionRelativeFlag;
++            return;
++        }
+     }
+ 
+ #ifdef ENABLE_VM_TRACING
+--- a/src/runner.h
++++ b/src/runner.h
+@@ -701,6 +701,8 @@
+ 
+     // Validated WAD16 Draw code IDs; -1 means the event uses the VM.
+     int32_t metroDrawFastSolidCode, metroDrawFastWallCode;
++    int32_t metroDrawFastEnemyCode[2];
++    int32_t metroEnemyLightVar, metroEnemyLastSpriteVar, metroEnemyNothingVar;
+     bool metroDrawFastPathEnabled;
+     // Precomputed assets map.
+     AssetsByNameEntry* assetsByName;
